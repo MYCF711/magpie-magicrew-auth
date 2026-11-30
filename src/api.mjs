@@ -221,6 +221,79 @@ export function isAuthRejection(err) {
   return /token\s*无效|invalid[\s_-]*(refresh[\s_-]*)?token|auth_token\s*不存在|unauthorized|未登录|请先登录|登录已失效|用户不存在|登录失败|凭证.{0,6}(失效|过期|无效)/i.test(msg)
 }
 
+// 套餐 / 权限类业务错误：上游明确说「这个账号不能这么用」，不是「凭证无效」。
+// 登录校验（fetchPoints）撞上它时不能把用户踢回登录页 —— 凭据本身是好的。
+// 已知业务码先留空：目前见过的套餐错误都是文案，码值没有稳定样本，宁可不猜。
+const PLAN_RESTRICTION_CODES = new Set()
+
+/**
+ * 这个错误是不是「套餐 / 权限限制」。
+ *
+ * 和 `isAuthRejection` 互斥：凭证类错误优先，绝不把 401/403 归成套餐问题。
+ * `edge`（WAF / CDN 的空 body 或 HTML）同样不算 —— 那是网络层，不是账号状态。
+ */
+export function isPlanRestriction(err) {
+  if (!err || err.edge) return false
+  if (isAuthRejection(err)) return false
+  const code = Number(err?.code ?? NaN)
+  if (PLAN_RESTRICTION_CODES.has(code)) return true
+  const msg = String(err?.message ?? err)
+  return /套餐|订阅|plan|subscri|升级|upgrade|配额|quota|额度|未开通|not\s*subscribed|权限|无权|permission/i.test(msg)
+}
+
+/**
+ * 这个错误是不是「上游临时不可用」—— 网关超时 / 5xx / 网络抖动。
+ *
+ * 2026-12-01 真机：本机带着 `HTTPS_PROXY=http://127.0.0.1:<port>`（本机代理），
+ * 登录校验那次积分请求只给了 2 秒，代理来不及回答就回 **HTTP 504**。
+ * 旧代码把它当「登录态失效」并 `noteOrg()`，用户看到的却是
+ * 「本机 Edge 里的登录态已失效（HTTP 504）」—— 凭据其实一直是好的。
+ *
+ * 判据顺序：
+ *   ① `isAuthRejection` 为真 → **false**（上游明确说凭证不认，优先按凭证算）；
+ *   ② `err.edge`（空 body / HTML）→ true（网络层，本来就不赖账号）；
+ *   ③ `status >= 500` → true；
+ *   ④ 文案命中超时 / 连接失败 / 5xx → true。
+ * 其余一律 false：**不认识的错误不许猜成临时故障**。
+ */
+export function isTransientFailure(err) {
+  if (!err) return false
+  if (isAuthRejection(err)) return false
+  if (err.edge) return true
+  const status = Number(err?.status)
+  if (Number.isFinite(status) && status >= 500) return true
+  const msg = String(err?.message ?? err)
+  return /HTTP\s*5\d\d|timeout|timed?\s*out|ECONN|ENOTFOUND|EAI_AGAIN|fetch failed|socket hang up|502|503|504/i.test(msg)
+}
+
+/**
+ * 只对「临时故障」重试的薄壳。
+ *
+ *   · `isTransientFailure(e)` 为假 → 立刻抛出，一次都不多试（401 / 套餐都不重试）；
+ *   · 临时故障 → 按 `delays` 退避重试，`attempts` 用尽仍失败则抛最后一个错；
+ *   · 成功就返回最后一次结果。
+ *
+ * `sleep` 只给测试注入用（默认真等）。默认 3 次 / 400ms + 1200ms：
+ * 登录是用户点出来的同步动作，等 1.6 秒比直接报「失效」划算得多。
+ */
+export async function retryTransient(fn, { attempts = 3, delays = [400, 1200], sleep } = {}) {
+  const wait = sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
+  const total = Math.max(1, Math.trunc(Number(attempts) || 1))
+  let lastErr
+  for (let i = 0; i < total; i++) {
+    try {
+      return await fn(i)
+    } catch (e) {
+      lastErr = e
+      if (!isTransientFailure(e) || i === total - 1) throw e
+      const ms = Number(delays[Math.min(i, delays.length - 1)] ?? 0)
+      if (ms > 0) await wait(ms)
+    }
+  }
+  // 循环不会走到这里（最后一次失败已 throw），留着满足「返回最后一次结果」的语义
+  throw lastErr
+}
+
 // ── ① 登录 ───────────────────────────────────────────────────────────
 
 /**
@@ -533,9 +606,19 @@ export function parsePointsValue(v) {
  *   `total` 读不到时退化成 0，只是为了老调用方（签到前后对比）不用改判空；
  *   判断「到底读没读到」看 `totalKnown`，`totalRaw` 留着排错。
  */
-export async function fetchPoints(token, org, host = SITES.cn.host) {
+export async function fetchPoints(token, org, host = SITES.cn.host, { maxTimeSec = 2, allowFallback = false } = {}) {
   // usage 钩子（额度卡片）也是 magpie 同步等待的，同样限时。
-  const res = await request(`${host}/api/v1/quota/points/total`, { headers: headersFor(token, org, host) }, { skipBrowser: true, skipCurl: true, maxTimeSec: 2 })
+  // 默认 2 秒不动；**登录校验**那条路经代理很容易超时，由 verifySignIn 传更大的预算。
+  //
+  // `allowFallback` 只给登录校验用（2026-12-01 实测）：
+  //   国际站 ESA 会按出口特征把人机判定成「非浏览器」并回 405 HTML，
+  //   惩罚态时连系统 curl 一起拦。插件自带的第三层通道（真 Chromium）能 200 穿过去，
+  //   实测冷启动 13.4 秒。额度卡片这类 0–2 秒预算的钩子**不许**打开它，否则会拖死 magpie。
+  const res = await request(
+    `${host}/api/v1/quota/points/total`,
+    { headers: headersFor(token, org, host) },
+    { skipBrowser: !allowFallback, skipCurl: !allowFallback, maxTimeSec },
+  )
   const body = await read(res)
   const d = body?.data ?? {}
   const total = parsePointsValue(d.total_points)
@@ -548,6 +631,26 @@ export async function fetchPoints(token, org, host = SITES.cn.host) {
       expiresAt: q?.expires_at,
     })),
     nextGrant: d.next_cycle_grant ?? null,
+  }
+}
+
+/**
+ * 登录校验：先读积分，读不到时区分「凭证坏了」和「套餐不让读」。
+ *
+ * 套餐 / 权限错误 → `{ ok: true, quota: false }`，登录继续（额度暂时不可读）；
+ * 其余错误（401/403、组织不存在、网络失败）原样抛出，仍判登录失败。
+ * `fetchPointsFn` 只给测试注入用。
+ * `maxTimeSec` 透传给 fetchPoints：usage 钩子用默认 2 秒，
+ * 登录校验传 12 秒（2026-12-01：本机走本地代理时，2 秒必超时 → 504）。
+ */
+export async function verifySignIn(jwt, org, host, { fetchPointsFn = fetchPoints, maxTimeSec = 2, allowFallback = false } = {}) {
+  try {
+    // 只有开了兜底才把 key 传下去：默认路径的 opts 形状保持不变（测试锁着）
+    const points = await fetchPointsFn(jwt, org, host, allowFallback ? { maxTimeSec, allowFallback: true } : { maxTimeSec })
+    return { ok: true, quota: true, points }
+  } catch (e) {
+    if (isPlanRestriction(e)) return { ok: true, quota: false, error: e }
+    throw e
   }
 }
 

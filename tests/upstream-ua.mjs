@@ -1,14 +1,16 @@
-// 出口指纹：api.mjs 的请求**不许伪装浏览器**，上游回 HTML 时也不许把整页塞进错误文案。
+// 出口指纹：api.mjs 的请求**统一发那一条浏览器 UA**，上游回 HTML 时也不许把整页塞进错误文案。
 // 纯离线 —— fetch 全是桩，不碰网络。
 //
 //   node tests/upstream-ua.mjs
 //
-// 为什么这条要单独钉（2026-11-03 真机，见 CHANGELOG 0.3.71）：
-//   国际站 magic-service.magicrew.ai 挂到阿里云 ESA 边缘之后，
-//   **带浏览器 UA 的请求一律 405 + 一整页 HTML**，非浏览器 UA 才透到 Go 服务。
-//   于是国内站全好、国际站全挂，用户看到的是额度卡片上
-//   `暂时无法获取额度：<!doctype html><html lang="zh-cn">…`。
-//   两件事都要锁：① UA 形态不许回退成 Mozilla/*；② HTML 错误页只归一成一句人话。
+// 为什么这条要单独钉：
+//   2026-11-03 国际站 magic-service.magicrew.ai 挂上阿里云 ESA 后，**带浏览器 UA
+//   的请求一律 405 + 一整页 HTML**，非浏览器 UA 才透到 Go 服务 —— 于是当时把 UA
+//   钉成 `curl/8.0`。
+//   2026-12-01 重测，ESA 规则**反过来**了：`curl/8.0` 成了被拦的那一方，
+//   Chrome UA（且不带 Origin）才 200。见 src/ua.mjs 头部的对照表。
+//   两件事继续锁：① UA 必须是那一条浏览器常量，不许回退成 Bun/node/curl 默认值；
+//   ② HTML 错误页只归一成一句人话。
 
 import assert from "node:assert/strict"
 import { readFileSync, mkdtempSync, mkdirSync, rmSync } from "node:fs"
@@ -80,7 +82,7 @@ const originOf = (call) => call.headers.origin ?? call.headers.Origin ?? ""
 
 console.log("UA / Origin —— 两站 WAF 的已验证通行组合")
 
-await checkAsync("登录 / 签 key / 续期 / 模型目录都带同一个非浏览器 UA", async () => {
+await checkAsync("登录 / 签 key / 续期 / 模型目录都带同一个浏览器 UA", async () => {
   // 每个请求一份新 Response —— 同一个 Response 的 body 只能读一次
   stub((url) => {
     if (url.includes("/api/v1/flows/models")) return json({ code: 1000, data: { models: [{ value: "m1", label: "M1" }] } })
@@ -102,8 +104,8 @@ await checkAsync("登录 / 签 key / 续期 / 模型目录都带同一个非浏�
   for (const c of calls) {
     const ua = uaOf(c)
     assert.ok(ua, `${c.url} 没带 user-agent`)
-    assert.doesNotMatch(ua, /^Mozilla\//i, `${c.url} 又在伪装浏览器：${ua}`)
-    assert.equal(ua, "curl/8.0")
+    assert.match(ua, /^Mozilla\/5\.0/, `${c.url} 必须带浏览器 UA：${ua}`)
+    assert.equal(ua, UA, `${c.url} 的 UA 与共享常量不一致：${ua}`)
     assert.equal(originOf(c), SITES.cn.web, `${c.url} 国内 Origin 必须是官网`)
   }
 })
@@ -113,7 +115,7 @@ await checkAsync("国际站的续期也带这个 UA（405 就出在那一站）"
   await refreshGatewayKey("rf", SITES.intl.host)
   assert.equal(calls.length, 1)
   assert.ok(calls[0].url.startsWith(SITES.intl.host))
-  assert.equal(uaOf(calls[0]), "curl/8.0")
+  assert.equal(uaOf(calls[0]), UA)
   assert.equal(originOf(calls[0]), "", "国际站带任何 Origin 都会被 ESA 405")
 })
 
@@ -253,11 +255,11 @@ const apiSrc = readFileSync(new URL("../src/api.mjs", import.meta.url), "utf8")
 // 值住在 src/ua.mjs（schannel.mjs 也要用，放 api.mjs 会成环），api.mjs 只转出。
 const uaSrc = readFileSync(new URL("../src/ua.mjs", import.meta.url), "utf8")
 
-check("UA 常量是两站实测共同可通行值", () => {
-  const m = uaSrc.match(/export const UA = "([^"]+)"/)
+check("UA 常量是两站实测共同可通行值（2026-12-01：桌面 Chrome UA）", () => {
+  const m = uaSrc.match(/export const UA =\s*"([^"]+)"/)
   assert.ok(m, "src/ua.mjs 没有导出 UA 常量")
-  assert.equal(m[1], "curl/8.0")
-  assert.doesNotMatch(m[1], /^Mozilla\/|^Bun\/|magpie-magicrew-auth/)
+  assert.match(m[1], /^Mozilla\/5\.0 .*Windows NT 10\.0.*Chrome\/\d+/, "UA 必须是桌面 Chrome 形态")
+  assert.doesNotMatch(m[1], /^Bun\/|^curl\/|magpie-magicrew-auth|undici/i)
 })
 
 check("api.mjs 只转出那一条常量，不另写第二份", () => {
