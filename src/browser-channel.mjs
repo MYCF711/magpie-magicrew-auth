@@ -32,9 +32,9 @@
 //
 // ⚠ 失败一律返回 null —— 调用方保留原来那次被拦的响应，不许把 null 当结果。
 
-import { spawn } from "node:child_process"
+import { spawn, execFileSync } from "node:child_process"
 import { readFileSync, existsSync, mkdtempSync, rmSync } from "node:fs"
-import { join } from "node:path"
+import { join, basename } from "node:path"
 import { tmpdir } from "node:os"
 
 /** 浏览器可执行文件：先找 Edge（Windows 自带），再找 Chrome */
@@ -93,6 +93,50 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms))
 }
 
+/**
+ * profile 目录还有几个浏览器进程端着。
+ *
+ * ⚠ Chromium（Edge 实测）在新 profile 上会先起一个**短命 launcher**：十几毫秒就以
+ * 退出码 0 交棒，真正带窗口/调试端口的进程随后才起。只看 `child.exitCode` 会把
+ * 「浏览器正在启动」判成「起不来」。按进程名收窄也是必须的——查询用的 powershell
+ * 自己命令行里就带着这个 profile 路径。
+ */
+function profileProcessCount(dir, exe) {
+  if (!dir) return 0
+  try {
+    if (process.platform === "win32") {
+      const literal = String(dir).replace(/'/gu, "''")
+      const name = basename(String(exe || "")).replace(/'/gu, "''")
+      const out = execFileSync(
+        "powershell",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          `$p = @(Get-CimInstance Win32_Process -Filter "Name='${name}'" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains('${literal}') }); $p.Count`,
+        ],
+        { encoding: "utf8", timeout: 20_000, stdio: ["ignore", "pipe", "ignore"] },
+      )
+      const n = Number.parseInt(String(out ?? "").trim(), 10)
+      return Number.isFinite(n) && n > 0 ? n : 0
+    }
+    const out = execFileSync("ps", ["-Ao", "command"], { encoding: "utf8", timeout: 10_000 })
+    return String(out ?? "").split(/\r?\n/u).filter((line) => line.includes(dir)).length
+  } catch {
+    return 0
+  }
+}
+
+/** 调试端口还答不答话 —— 判断浏览器是否真的活着的硬证据。 */
+async function cdpReachable(port) {
+  try {
+    const r = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(1500) })
+    return r.ok
+  } catch {
+    return false
+  }
+}
+
 async function getJSON(url, timeoutMs = 10_000) {
   const ctl = new AbortController()
   const t = setTimeout(() => ctl.abort(), timeoutMs)
@@ -132,14 +176,20 @@ async function launch() {
   // Edge 把实际端口写进 <profile>/DevToolsActivePort 第一行
   let port = null
   const deadline = Date.now() + 25_000
+  let exitCheckedAt = 0
   while (!port && Date.now() < deadline) {
-    if (child.exitCode !== null) break
     try {
       const raw = readFileSync(join(profile, "DevToolsActivePort"), "utf8").split("\n")
       const n = Number((raw[0] || "").trim())
       if (Number.isFinite(n) && n > 0) port = n
     } catch {}
-    if (!port) await sleep(150)
+    if (port) break
+    // 短命 launcher 交棒后真实浏览器还在起：每 2 秒查一次进程，确认真没了才放弃。
+    if (child.exitCode !== null && Date.now() - exitCheckedAt > 2_000) {
+      exitCheckedAt = Date.now()
+      if (profileProcessCount(profile, exe) <= 0) break
+    }
+    await sleep(150)
   }
 
   if (!port) {
@@ -150,11 +200,21 @@ async function launch() {
 
   const inst = { child, profile, port, tabs: new Map(), seq: 0, chains: new Map() }
 
-  // 进程退出 → 标记失效，下次重建
+  // 进程退出 → 先复核 CDP，再决定是否标记失效。
+  // ⚠ 子进程退不等于浏览器没了（短命 launcher 交棒），立刻判死会把这路通道整段废掉。
   child.on("exit", () => {
-    inst.dead = true
-    if (_inst === inst) _inst = null
-    try { rmSync(profile, { recursive: true, force: true }) } catch {}
+    const confirmDead = async (attempt = 0) => {
+      if (inst.dead) return
+      if (await cdpReachable(inst.port)) return
+      if (attempt < 5) {
+        setTimeout(() => { void confirmDead(attempt + 1) }, 1_500).unref?.()
+        return
+      }
+      inst.dead = true
+      if (_inst === inst) _inst = null
+      try { rmSync(profile, { recursive: true, force: true }) } catch {}
+    }
+    void confirmDead()
   })
 
   return inst

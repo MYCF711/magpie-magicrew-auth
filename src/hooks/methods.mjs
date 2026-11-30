@@ -24,9 +24,13 @@
 
 import {
   issueGatewayKey,
-  fetchPoints,
   fetchWho,
   fetchOwnInviteCode,
+  verifySignIn,
+  isAuthRejection,
+  isPlanRestriction,
+  isTransientFailure,
+  retryTransient,
 } from "../api.mjs"
 import {
   inviteToUse,
@@ -46,6 +50,7 @@ import {
   readInvitePolicy,
 } from "../store.mjs"
 import { readLocalCreds } from "../local-browser.mjs"
+import { waitForCredsFromEither } from "../creds-race.mjs"
 import { CLIP_HINT, clipboardText, parseCreds, pollClipboard } from "../clipboard.mjs"
 import { readVisionModel } from "../vision.mjs"
 import { captureCredential } from "../credentials.mjs"
@@ -57,6 +62,73 @@ import {
   orgProbeCodes,
   startCodeLogin,
 } from "../headless.mjs"
+
+// 登录流程的默认实现。makeMethods 的第二个参数只给测试注入用；
+// 生产路径不传，全部落回这里。
+const DEFAULTS = {
+  readLocalCreds,
+  acceptCreds,
+  verifySignIn,
+  issueGatewayKey,
+  writeSession,
+  noteOrg,
+  readKnownOrgs,
+  afterSignIn,
+  kickoffOnboarding,
+  fetchWho,
+  noteLoginFailure,
+  retryTransient,
+  waitForCredsFromEither,
+  inviteToUse,
+  inviteNote,
+}
+
+/**
+ * 一条登录态（本机浏览器 / 自开窗口 / CDP）要不要采信。
+ *
+ * 历史包袱：`magicrew-orgs-<site>.json` 只记「哪些 org 曾经加过」。早先只要
+ * org 出现在这份名单里就拒绝，本意是「别让自动接上顶掉用户已有账号」。这个判据
+ * 把「同一个号重新登录」也挡死了：org 在名单里，但当前根本没有它的会话
+ * （登录从没完成 / 用户删了账号 / 换了机器），于是两条读凭据的路都判不可接受，
+ * 界面永远停在「请在浏览器中完成登录」。
+ *
+ * 现在的规则 —— 只有「已知 org **且**当前确实挂着这个 org 的会话」才拒绝：
+ *   · org 不在名单            → 接受（新号）
+ *   · org 在名单、当前无会话  → 接受（本次修复）
+ *   · org 在名单、会话是别的  → 接受（当前账号已经不是它）
+ *   · org 在名单、会话也是它  → 拒绝（用户点登录是想加新号，别自动接上）
+ *   · 读会话失败              → 接受，并记一条日志（配置坏了不能把人锁死）
+ *
+ * @param {object} c 站点闭包（只用 `c.id`）
+ * @param {object} creds `{ jwt, org }`
+ * @param {{readSessionFn?:Function, readKnownOrgsFn?:Function}} [deps] 测试注入；
+ *        两个函数都收到站点闭包 `c`，默认走 store.mjs 的 readSession / readKnownOrgs
+ * @returns {boolean}
+ */
+export function acceptCreds(c, creds, { readSessionFn, readKnownOrgsFn } = {}) {
+  const jwt = typeof creds?.jwt === "string" ? creds.jwt : ""
+  const org = typeof creds?.org === "string" ? creds.org : ""
+  if (!jwt.startsWith("eyJ") || !org) return false
+
+  let known = []
+  try {
+    known = readKnownOrgsFn ? readKnownOrgsFn(c) : readKnownOrgs(c.id)
+  } catch (e) {
+    console.error(`[magicrew] 读取已知组织失败，按未知组织接受（${c?.id}）：${String(e?.message ?? e)}`)
+    known = []
+  }
+  if (!Array.isArray(known) || !known.includes(org)) return true
+
+  // 已知 org：只有当前会话仍是同一个 org 时才拒绝
+  let session = null
+  try {
+    session = readSessionFn ? readSessionFn(c) : readSession(c.id)
+  } catch (e) {
+    console.error(`[magicrew] 读取当前会话失败，按「无会话」接受（${c?.id}）：${String(e?.message ?? e)}`)
+    return true
+  }
+  return !session || session.org !== org
+}
 
 /**
  * 账号刚加进来（登录成功）→ 立刻检查并补完「新人引导任务」。
@@ -125,6 +197,11 @@ async function afterSignIn(c, jwt, org, { isNewRegistration = false } = {}) {
   } catch {}
 }
 
+/** issueGatewayKey 撞上套餐限制时的统一文案：登录已经成功，别让用户以为凭据错了。 */
+function planKeyErrorMessage(e) {
+  return `登录已成功，但当前账号套餐不支持创建 API Key（上游：${String(e?.message ?? e)}）。请升级套餐或换一个账号。`
+}
+
 /**
  * 登录拿到 jwt + org 之后的统一收尾。
  *
@@ -132,7 +209,7 @@ async function afterSignIn(c, jwt, org, { isNewRegistration = false } = {}) {
  * 记组织 / 滚邀请码 / 补新人任务 / 取昵称」这一串只有一份实现。
  *
  * `orgs` 是候选组织列表（无头那条路拿不到「用户当前选中的组织」，只能猜）。
- * 按顺序用 `fetchPoints` 真验一遍，第一个验得过才算。
+ * 按顺序用 `verifySignIn` 真验一遍，第一个验得过才算（套餐受限也算登录成功）。
  *
  * 后两个参数只影响**卡片上显示的名字**，但选错会让同一个号在两条登录路上
  * 算出不同的 accountId，magpie 就把同一个号加成两条（真机踩过）。三档优先级：
@@ -145,7 +222,7 @@ async function afterSignIn(c, jwt, org, { isNewRegistration = false } = {}) {
  *     这样和浏览器登录那条路算出来的是同一个
  *
  * ⚠ 别说这解决了「多组织选哪个」—— **它没解决，只是容错**：
- *   账号所属的任何一个组织都能通过 `fetchPoints`（只要 JWT 有效），
+ *   账号所属的任何一个组织都能通过 `verifySignIn`（只要 JWT 有效），
  *   所以「第一个验得过的」实际就是「列表第一个」。
  *   真正的区别在浏览器登录那条路：它直接读 localStorage 里用户**当前选中**的那个。
  *   服务端虽然给了 `is_current` 字段，但实测恒为 false（带不带 organization-code
@@ -156,13 +233,19 @@ async function completeSignIn(c, jwt, org, orgs = [], preferredAccountId = null,
   const candidates = [org, ...orgs.filter((o) => o && o !== org)]
   let lastErr = null
   let picked = null
+  let quotaUnavailable = false
 
   for (const o of candidates) {
     try {
-      // 真的验一次：读积分能过，说明 JWT + 组织码都对
-      await fetchPoints(jwt, o, c.host)
-      picked = o
-      break
+      // 真的验一次：读积分能过，说明 JWT + 组织码都对；
+      // 套餐 / 权限错误不算凭证失败，登录继续（quota:false）
+      // 登录路径给 30 秒并开浏览器兜底（usage 钩子仍走默认 2 秒）
+      const v = await verifySignIn(jwt, o, c.host, { maxTimeSec: 30, allowFallback: true })
+      if (v.quota === false) quotaUnavailable = true
+      if (v.ok) {
+        picked = o
+        break
+      }
     } catch (e) {
       lastErr = e
     }
@@ -188,9 +271,12 @@ async function completeSignIn(c, jwt, org, orgs = [], preferredAccountId = null,
     }
     for (const o of [...new Set(more)]) {
       try {
-        await fetchPoints(jwt, o, c.host)
-        picked = o
-        break
+        const v = await verifySignIn(jwt, o, c.host, { maxTimeSec: 30, allowFallback: true })
+        if (v.quota === false) quotaUnavailable = true
+        if (v.ok) {
+          picked = o
+          break
+        }
       } catch (e) {
         lastErr = e
       }
@@ -204,7 +290,17 @@ async function completeSignIn(c, jwt, org, orgs = [], preferredAccountId = null,
   const wasKnown = readKnownOrgs(c.id).includes(picked)
   const registered = isNewRegistration === null ? !wasKnown : Boolean(isNewRegistration)
 
-  const key = await issueGatewayKey(jwt, picked, c.host)
+  // 套餐受限的账号仍可登录：key 能签就签；签不了也不能静默写成普通失败
+  let key
+  try {
+    key = await issueGatewayKey(jwt, picked, c.host)
+  } catch (e) {
+    if (isPlanRestriction(e)) return { type: "failed", error: planKeyErrorMessage(e) }
+    throw e
+  }
+  if (quotaUnavailable) {
+    console.error(`[magicrew] ${picked} 的积分接口受套餐限制，登录继续（额度暂不可读）`)
+  }
   writeSession(c.id, jwt, picked)
   noteOrg(c.id, picked)
   // 滚邀请码：把这个账号自己的码存成下一次用的；注册成功的话同时记成「最后一个新号」
@@ -531,7 +627,25 @@ export function inviteNote(c) {
 //
 // `store.inviteToUse(siteId)` 是唯一读模式的地方，它直接问开关（`inviteFirstOn`）。
 
-export function makeMethods(c) {
+export function makeMethods(c, deps = {}) {
+  // 同名局部绑定遮蔽模块级实现：登录分支里仍沿用原函数名，
+  // 测试只需换 deps，不用另造一套代码路径。
+  const readLocalCreds = deps.readLocalCreds ?? DEFAULTS.readLocalCreds
+  const acceptCreds = deps.acceptCreds ?? DEFAULTS.acceptCreds
+  const verifySignIn = deps.verifySignIn ?? DEFAULTS.verifySignIn
+  const issueGatewayKey = deps.issueGatewayKey ?? DEFAULTS.issueGatewayKey
+  const writeSession = deps.writeSession ?? DEFAULTS.writeSession
+  const noteOrg = deps.noteOrg ?? DEFAULTS.noteOrg
+  const readKnownOrgs = deps.readKnownOrgs ?? DEFAULTS.readKnownOrgs
+  const afterSignIn = deps.afterSignIn ?? DEFAULTS.afterSignIn
+  const kickoffOnboarding = deps.kickoffOnboarding ?? DEFAULTS.kickoffOnboarding
+  const fetchWho = deps.fetchWho ?? DEFAULTS.fetchWho
+  const noteLoginFailure = deps.noteLoginFailure ?? DEFAULTS.noteLoginFailure
+  const retryTransient = deps.retryTransient ?? DEFAULTS.retryTransient
+  const waitForCredsFromEither = deps.waitForCredsFromEither ?? DEFAULTS.waitForCredsFromEither
+  const inviteToUse = deps.inviteToUse ?? DEFAULTS.inviteToUse
+  const inviteNote = deps.inviteNote ?? DEFAULTS.inviteNote
+
   // 浏览器登录的等待上限：国际站链路长、没代理时首屏/登录态写入都慢，
   // 5 分钟经常卡在「验证码刚到、窗口还没开」那一下（真机反馈）。国际站给 15 分钟。
   const browserWaitMs = c.id === "magicrew-intl" ? 15 * 60_000 : 5 * 60_000
@@ -566,16 +680,158 @@ export function makeMethods(c) {
           : `${c.web}/login`
         const hostFragment = new URL(c.web).hostname
 
+        /**
+         * 拿到一份凭据后的统一收尾：真验一次 → 换 key → 落会话/组织 → 后置任务。
+         * ⓿ 的回落窗口、主浏览器窗口、剪贴板降级都走这里，避免三份成功逻辑。
+         */
+        async function finishWithCreds(got) {
+          try {
+            if (!got.org) throw new Error("只拿到 JWT，没有组织码")
+            // 用户已经在一个真浏览器里登完了：这时候 WAF 大概率还在拦 node / curl，
+            // 所以必须放开第三层通道（真 Chromium）。冷启动实测 13.4 秒，给 45 秒。
+            const v = await verifySignIn(got.jwt, got.org, c.host, { maxTimeSec: 45, allowFallback: true })
+            if (!v.ok) throw v.error ?? new Error("登录态验证失败")
+            const key = await issueGatewayKey(got.jwt, got.org, c.host)
+            // 「magpie 里第一次见这个 org」= 当作新加进来的号
+            const wasKnown = readKnownOrgs(c.id).includes(got.org)
+            writeSession(c.id, got.jwt, got.org)
+            noteOrg(c.id, got.org)
+            await afterSignIn(c, got.jwt, got.org, { isNewRegistration: !wasKnown })
+            kickoffOnboarding(c, got.jwt, got.org)
+            return {
+              type: "success",
+              access: key.apiKey,
+              refresh: key.refreshToken,
+              expires: Date.now() + 2 * 3600_000,
+              accountId: got.name || got.org,
+              uid: got.org,
+              jwt: got.jwt,
+              org: got.org,
+            }
+          } catch (e) {
+            if (isPlanRestriction(e)) {
+              return { type: "failed", error: planKeyErrorMessage(e) }
+            }
+            return { type: "failed", error: String(e?.message ?? e) }
+          }
+        }
+
+        /**
+         * 真正开一个插件自己的浏览器窗口，并等窗口 / 本机任一给出可用凭据。
+         *
+         * ⓿ 预读命中时 authorize 只返回 opened:true，**没有开窗**；校验一旦不是
+         * 凭证类失败（405 / 5xx / 未知错误），必须在这里补开窗口，不能让用户
+         * 既没有窗口也没有登录态。主浏览器分支也复用同一段等待与收尾。
+         *
+         * @param {string} url 登录页
+         * @param {string} hostFragment 站点主机名（用于读本机 localStorage）
+         * @param {{browser?:object, session?:object, why?:string}|null} pre 已由调用方拉起的窗口
+         */
+        async function openAndWait(url, hostFragment, pre = null) {
+          let browser = pre?.browser ?? deps.browserModule ?? null
+          let session = pre?.session ?? null
+          let why = pre?.why ?? ""
+
+          // 没传已开窗口：现在真的拉一个。⓿ 的回落走这一支。
+          if (!session && !pre) {
+            if (deps.launchLoginBrowser) {
+              browser = browser ?? {
+                launchLoginBrowser: deps.launchLoginBrowser,
+                closeSession: deps.closeLoginBrowser,
+                waitForCreds: async () => null,
+              }
+            } else {
+              try {
+                browser = await import("../browser-login.mjs")
+              } catch (e) {
+                why = `浏览器登录模块加载失败：${String(e?.message ?? e).slice(0, 200)}`
+                noteLoginFailure(c.id, why)
+                return {
+                  type: "failed",
+                  error: `打不开浏览器：${why}。这不是凭证失效；请确认本机装有 Edge/Chrome 后重试，或改用「登录态（JWT + 组织码）」。`,
+                }
+              }
+            }
+
+            const launch = deps.launchLoginBrowser ?? browser?.launchLoginBrowser
+            if (typeof launch !== "function") {
+              why = "没有可用的浏览器启动器"
+              noteLoginFailure(c.id, why)
+              return {
+                type: "failed",
+                error: `打不开浏览器：${why}。窗口没有创建，这不是登录态或凭证的问题；请改用「登录态（JWT + 组织码）」。`,
+              }
+            }
+            try {
+              session = await launch(url)
+            } catch (e) {
+              why = String(e?.message ?? e).slice(0, 300)
+              noteLoginFailure(c.id, `launch: ${why}`)
+              return {
+                type: "failed",
+                error: `打不开浏览器：${why || "启动失败"}。窗口没有创建，这不是登录态或凭证失效；请确认本机装有 Edge/Chrome 后重试，或改用「登录态（JWT + 组织码）」。`,
+              }
+            }
+          }
+
+          if (!session) {
+            return {
+              type: "failed",
+              error: `打不开浏览器${why ? `（${why}）` : ""}。窗口没有创建，这不是凭证失效；请确认本机装有 Edge/Chrome 后重试，或改用「登录态（JWT + 组织码）」。`,
+            }
+          }
+          if (!browser) browser = { waitForCreds: async () => null }
+
+          let hit = null
+          try {
+            hit = await waitForCredsFromEither({
+              waitCdp: () => browser.waitForCreds(session, hostFragment, { timeout: browserWaitMs }),
+              readLocal: () => readLocalCreds(hostFragment),
+              // 与 ⓿ 同一个守卫：已知 org 只有「当前会话还是它」时才不接
+              isAcceptable: (creds) => acceptCreds(c, creds),
+              intervalMs: 1500,
+              timeoutMs: browserWaitMs,
+              log: (m) => console.error(`[magicrew] 凭据竞速: ${m}`),
+            })
+            if (hit) {
+              if (hit.source === "local") {
+                console.error(
+                  `[magicrew] 登录态来自本机浏览器 ${hit.creds?.browser || session.name || "浏览器"}（source=local），已关掉自开窗口`,
+                )
+              } else {
+                console.error(`[magicrew] 登录态来自自开窗口 ${session.name || "浏览器"}（source=cdp）`)
+              }
+            }
+          } catch (e) {
+            why = String(e?.message ?? e).slice(0, 200)
+            console.error(`[magicrew] 等待窗口凭据失败：${why}`)
+          }
+
+          // 拿到就关窗：先 Browser.close 让它把 cookie 刷到磁盘，
+          // 关不掉再 taskkill 整棵进程树
+          if (browser?.closeSession) await browser.closeSession(session).catch(() => {})
+          else if (deps.closeLoginBrowser) await deps.closeLoginBrowser(session).catch(() => {})
+
+          if (!hit) {
+            return {
+              type: "failed",
+              error: `浏览器窗口已打开，但 ${browserWaitMin} 分钟内没在里面读到 ${c.SHORT} 的登录状态。请确认登录的是这个站点；也可以改用「登录态（JWT + 组织码）」那条备选。`,
+            }
+          }
+          return finishWithCreds(hit.creds)
+        }
+
         // ⓿ 本机浏览器里已经有这个站点的登录态 → 直接接上，不开窗口。
         //
         //   这是「有的人网页登录了、插件里却没多出账号」的正解：用户平时那个浏览器
         //   登录完，凭据就已经落在它的 localStorage 里了 —— 读文件就能拿到，
         //   不用再让他在这个窗口里重登一次。
         //
-        //   ⚠ 只在这个账号**还没加过**时自动接：否则用户点登录是想加新账号，
-        //     自动接上的会是同一个，magpie 侧（同 accountId + 同 uid）只会替换旧账号。
+        //   ⚠ 只在这个账号**当前没有会话**时自动接：已知 org 若还挂着同一 org 的
+        //     会话，说明用户点登录是想加新账号；自动接上的会是同一个，magpie 侧
+        //     （同 accountId + 同 uid）只会替换旧账号。判定统一走 acceptCreds()。
         const local = readLocalCreds(hostFragment)
-        if (local && !readKnownOrgs(c.id).includes(local.org)) {
+        if (local && acceptCreds(c, local)) {
           return {
             url,
             opened: true, // 凭据来自本机浏览器，我们没开页面 —— 别让 magpie 再开一个
@@ -585,22 +841,47 @@ export function makeMethods(c) {
               let r
               try {
                 // 请求放在 callback 里：authorize 必须立刻返回，而且没被调用时不该打网络
-                await fetchPoints(local.jwt, local.org, c.host)
-                r = await issueGatewayKey(local.jwt, local.org, c.host)
+                // 只对临时故障（504 / 5xx / 网络抖动）重试；401 / 套餐错误一次都不多试。
+                // 登录校验给 12 秒：本机走本地代理时，积分接口 2 秒必超时。
+                // ⚠ 这一条**故意不**开 allowFallback：本机凭据验不过时要**尽快**失败，
+                //   好让下面的 openAndWait 立刻把窗口拉起来（用户点登录，期望是「看到浏览器」）。
+                //   405 形态下 node fetch 约 0.2 秒就回，retryTransient 三次也才 1 秒多。
+                r = await retryTransient(async () => {
+                  const v = await verifySignIn(local.jwt, local.org, c.host, { maxTimeSec: 12 })
+                  if (!v.ok) throw v.error ?? new Error("登录态验证失败")
+                  return issueGatewayKey(local.jwt, local.org, c.host)
+                })
               } catch (e) {
-                // 本机那把失效了：记进「加过」名单，下次点登录就走窗口
-                noteOrg(c.id, local.org)
-                return {
-                  type: "failed",
-                  error: `本机 ${local.browser} 里的登录态已失效（${String(e?.message ?? e)}）。再点一次登录会打开窗口；或者先去那个浏览器里重新登录。`,
+                // 套餐限制说明登录态是好的，只是不能建 key —— 别把它记成失效
+                if (isPlanRestriction(e)) {
+                  return { type: "failed", error: planKeyErrorMessage(e) }
                 }
+                // 只有上游**明确不认这份凭证**，才叫「失效」并记进「加过」名单
+                if (isAuthRejection(e)) {
+                  // 本机那把失效了：记进「加过」名单，下次点登录就走窗口
+                  noteOrg(c.id, local.org)
+                  return {
+                    type: "failed",
+                    error: `本机 ${local.browser} 里的登录态已失效（${String(e?.message ?? e)}）。再点一次登录会打开窗口；或者先去那个浏览器里重新登录。`,
+                  }
+                }
+
+                // 非凭证类失败：⓿ 从头到尾没有开过窗口，只返回了 opened:true。
+                // 这里必须真把浏览器拉起来再等一次 —— 否则用户既没窗口、也没登录态。
+                // 405 / 5xx / 未知错误都走这条；凭证没被否定，不许 noteOrg。
+                const transient = isTransientFailure(e)
+                console.error(
+                  `[magicrew] 本机登录态校验失败（${transient ? "临时故障" : "未分类"}）：${String(e?.message ?? e)}，改为打开浏览器窗口等待`,
+                )
+                return await openAndWait(url, hostFragment)
               }
               writeSession(c.id, local.jwt, local.org)
               noteOrg(c.id, local.org)
               // 等它落盘再返回：这条以前是 .catch(()=>{}) 发射后不管，
               // 一旦 host 进程在 callback 之后被回收，滚动就永远不生效
-              // 这条分支只在「这个 org 还没加过」时才进（见上面 readKnownOrgs 的判断）⇒ 算新号
-              await afterSignIn(c, local.jwt, local.org, { isNewRegistration: true })
+              // 「新号」仍按 org 是否首次出现算：已知 org 只是会话丢了，不能当新注册
+              const wasKnown = readKnownOrgs(c.id).includes(local.org)
+              await afterSignIn(c, local.jwt, local.org, { isNewRegistration: !wasKnown })
               kickoffOnboarding(c, local.jwt, local.org)
               const who = await fetchWho(local.jwt, local.org, c.host).catch(() => null)
               return {
@@ -650,18 +931,15 @@ export function makeMethods(c) {
               : `没能自己拉起浏览器${why ? `（${why}）` : "（本机没找到 Chrome / Edge / 360 等 Chromium 内核浏览器）"}，已改用系统浏览器打开登录页。\n登录完成后，在页面里按 F12 → Console 粘这一行：\n${CLIP_HINT}`) + inviteNote(c),
           method: "auto",
           async callback() {
-            let got = null
-
-            // ① 首选：从我们自己拉起来的浏览器里读
+            // 自开窗口已经由 authorize 拉起：等待 / 关窗 / 收尾统一走 openAndWait，
+            // 与 ⓿ 的回落共用同一份实现。
             if (session && browser) {
-              got = await browser.waitForCreds(session, hostFragment, { timeout: browserWaitMs }).catch(() => null)
-              // 拿到就关窗：先 Browser.close 让它把 cookie 刷到磁盘，
-              // 关不掉再 taskkill 整棵进程树
-              await browser.closeSession(session).catch(() => {})
+              return openAndWait(url, hostFragment, { browser, session, why })
             }
 
-            // ② 降级：读剪贴板
-            if (!got && skipPromise) {
+            // 启动失败 → 保留原来的剪贴板降级，不把「没窗口」伪装成凭证问题。
+            let got = null
+            if (skipPromise) {
               const skip = (await skipPromise).trim()
               got = await pollClipboard({ skip })
             }
@@ -669,39 +947,10 @@ export function makeMethods(c) {
             if (!got) {
               return {
                 type: "failed",
-                error: session
-                  ? `浏览器开着了，但 ${browserWaitMin} 分钟内没在里面读到登录状态 —— 是还没登完，还是登的不是这个站点？`
-                  : `${browserWaitMin} 分钟内没拿到登录状态。可以改用「登录态（JWT + 组织码）」那条备选。`,
+                error: `${browserWaitMin} 分钟内没拿到登录状态。可以改用「登录态（JWT + 组织码）」那条备选。`,
               }
             }
-
-            try {
-              if (!got.org) throw new Error("只拿到 JWT，没有组织码")
-              // 真的验一次：读积分能过，说明 JWT + 组织码都对
-              await fetchPoints(got.jwt, got.org, c.host)
-              const key = await issueGatewayKey(got.jwt, got.org, c.host)
-              // 「magpie 里第一次见这个 org」= 当作新加进来的号（浏览器那条路没有
-              // 「服务端有没有跳过旋转图」这种准信号，只能按这个估）
-              const wasKnown = readKnownOrgs(c.id).includes(got.org)
-              writeSession(c.id, got.jwt, got.org)
-              noteOrg(c.id, got.org)
-              // 滚邀请码：把这个账号自己的码存成下一次用的（等落盘再返回）
-              await afterSignIn(c, got.jwt, got.org, { isNewRegistration: !wasKnown })
-              kickoffOnboarding(c, got.jwt, got.org)
-              return {
-                type: "success",
-                access: key.apiKey,
-                refresh: key.refreshToken,
-                expires: Date.now() + 2 * 3600_000,
-                // 卡片显示能认的名字（手机号 / 邮箱 / 昵称），不是随机组织码
-                accountId: got.name || got.org,
-                uid: got.org,
-                jwt: got.jwt,
-                org: got.org,
-              }
-            } catch (e) {
-              return { type: "failed", error: String(e?.message ?? e) }
-            }
+            return finishWithCreds(got)
           },
         }
       },
@@ -743,7 +992,8 @@ export function makeMethods(c) {
         if (!org) throw new Error("没填组织码")
 
         const result = (async () => {
-          await fetchPoints(jwt, org, c.host)
+          const v = await verifySignIn(jwt, org, c.host, { maxTimeSec: 30, allowFallback: true })
+          if (!v.ok) throw v.error ?? new Error("登录态验证失败")
           return issueGatewayKey(jwt, org, c.host)
         })()
 
@@ -759,6 +1009,7 @@ export function makeMethods(c) {
             try {
               r = await result
             } catch (e) {
+              if (isPlanRestriction(e)) return { type: "failed", error: planKeyErrorMessage(e) }
               return { type: "failed", error: String(e?.message ?? e) }
             }
             // 同浏览器那条：magpie 里第一次见这个 org 才当成「新加进来的号」

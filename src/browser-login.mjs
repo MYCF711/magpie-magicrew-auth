@@ -16,9 +16,9 @@
 //   **每次登录一个一次性 profile，用完删** —— 为什么不能复用，见下面 newProfileDir()。
 
 import { spawn, execFileSync } from "node:child_process"
-import { existsSync, readFileSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs"
+import { existsSync, readFileSync, mkdirSync, readdirSync, rmSync, statSync, copyFileSync } from "node:fs"
 import { homedir } from "node:os"
-import { join, basename } from "node:path"
+import { join, basename, dirname } from "node:path"
 
 const BASE = () => join(homedir(), ".cache", "magpie")
 
@@ -224,9 +224,10 @@ export function findBrowser({ candidates } = {}) {
  * @param {() => boolean} [aborted] 返回 true 就立刻放弃（比如进程已经退出了），
  *        免得为一个死掉的进程白等满 8 秒
  */
-async function waitPort(dir, timeoutMs = 20_000, aborted = null) {
+async function waitPort(dir, timeoutMs = 20_000, aborted = null, alive = null) {
   const f = join(dir, "DevToolsActivePort")
   const deadline = Date.now() + timeoutMs
+  let lastAliveProbe = 0
   while (Date.now() < deadline) {
     try {
       const line = readFileSync(f, "utf8").split("\n")[0].trim()
@@ -241,11 +242,103 @@ async function waitPort(dir, timeoutMs = 20_000, aborted = null) {
         const port = Number(line)
         if (port > 0) return port
       } catch {}
-      return 0
+      // ⚠ Chromium 会先起一个短命 launcher 交棒：子进程 exit 不等于浏览器没起来。
+      //   每 2 秒复核一次「该 profile 还有没有进程端着」，有就继续等端口。
+      if (!alive) return 0
+      if (Date.now() - lastAliveProbe < 2_000) {
+        await new Promise((r) => setTimeout(r, 250))
+        continue
+      }
+      lastAliveProbe = Date.now()
+      if (!alive()) return 0
     }
     await new Promise((r) => setTimeout(r, 250))
   }
   return 0
+}
+
+/** 日常浏览器的 user-data 根目录（用于复用它的登录态）。 */
+function systemUserDataDir(exePath) {
+  const p = String(exePath ?? "").toLowerCase()
+  const local = process.env.LOCALAPPDATA ?? ""
+  if (!local) return ""
+  if (p.includes("microsoft\\edge")) return join(local, "Microsoft", "Edge", "User Data")
+  if (p.includes("google\\chrome")) return join(local, "Google", "Chrome", "User Data")
+  if (p.includes("brave")) return join(local, "BraveSoftware", "Brave-Browser", "User Data")
+  return ""
+}
+
+/** 浏览器在跑时文件是独占打开的：先普通复制，失败再用共享读打开重试。 */
+function copyFileShared(source, target) {
+  mkdirSync(dirname(target), { recursive: true })
+  try {
+    copyFileSync(source, target)
+    return true
+  } catch {}
+  try {
+    const esc = (s) => String(s).replace(/'/gu, "''")
+    execFileSync(
+      "powershell",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        `$s=[System.IO.File]::Open('${esc(source)}','Open','Read','ReadWrite'); $t=[System.IO.File]::Create('${esc(target)}'); $s.CopyTo($t); $t.Dispose(); $s.Dispose()`,
+      ],
+      { stdio: "ignore", timeout: 20_000 },
+    )
+    return existsSync(target)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 用「日常浏览器」的登录态起临时 profile。
+ *
+ * 为什么：全新 profile 没有 Google / 微信等会话，Google 登录页会直接判
+ * 「此浏览器或应用可能不安全」，连账号选择都不给。复制默认 profile 的
+ * `Local State`（cookie 解密钥）+ `Network/Cookies` 后，Google 看到的是
+ * 用户已登录的浏览器；profile 仍是独立的，CDP 照样能读，退出后整目录删除。
+ */
+export function seedProfileFromSystem(dir, exePath) {
+  const root = systemUserDataDir(exePath)
+  if (!root || !existsSync(root)) return { seeded: false, copied: [], root, reason: "no-system-profile" }
+  const rels = ["Local State", join("Default", "Network", "Cookies"), join("Default", "Network", "Cookies-journal")]
+  const copied = []
+  for (const rel of rels) {
+    const source = join(root, rel)
+    if (!existsSync(source)) continue
+    if (copyFileShared(source, join(dir, rel))) copied.push(rel)
+  }
+  return { seeded: copied.some((rel) => !rel.endsWith("-journal")), copied, root }
+}
+
+/** 该 profile 目录还有几个浏览器进程端着（短命 launcher 交棒后浏览器仍在）。 */
+function profileProcessCount(dir, exePath) {
+  if (!dir) return 0
+  try {
+    if (process.platform === "win32") {
+      const literal = String(dir).replace(/'/gu, "''")
+      const name = basename(String(exePath || "msedge.exe")).replace(/'/gu, "''")
+      const out = execFileSync(
+        "powershell",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          `$p = @(Get-CimInstance Win32_Process -Filter "Name='${name}'" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains('${literal}') }); $p.Count`,
+        ],
+        { encoding: "utf8", timeout: 20_000, stdio: ["ignore", "pipe", "ignore"] },
+      )
+      const n = Number.parseInt(String(out ?? "").trim(), 10)
+      return Number.isFinite(n) && n > 0 ? n : 0
+    }
+    const out = execFileSync("ps", ["-Ao", "command"], { encoding: "utf8", timeout: 10_000 })
+    return String(out ?? "").split(/\r?\n/u).filter((line) => line.includes(dir)).length
+  } catch {
+    return 0
+  }
 }
 
 /**
@@ -335,6 +428,10 @@ async function launchOne(cand, url) {
     } catch {}
   }
 
+  // 复用日常浏览器的登录态：全新 profile 会让 Google 登录页直接判「浏览器不安全」，
+  // 连账号选择都不给。只复制解密钥与 cookie 库，目录仍是独立的一次性 profile。
+  const seeded = seedProfileFromSystem(dir, cand.path)
+
   let child
   try {
     child = spawn(
@@ -344,6 +441,10 @@ async function launchOne(cand, url) {
         "--remote-debugging-port=0",
         // 新版 Chrome 连 CDP 的 WebSocket 要放行来源，否则 /json/* 能取到、WebSocket 连不上
         "--remote-allow-origins=*",
+        // ⚠ 带调试端口启动时 `navigator.webdriver` 是 true，Google 登录页据此直接判
+        //   「此浏览器或应用可能不安全」（2026-12-01 实测 wd:true）。关掉这个特征，
+        //   页面才把窗口当普通浏览器。
+        "--disable-blink-features=AutomationControlled",
         "--no-first-run",
         "--no-default-browser-check",
         // ═══ 以下照抄 GoogleChrome/chrome-launcher 的 DEFAULT_FLAGS（只留跨平台、有意义的）═══
@@ -382,7 +483,12 @@ async function launchOne(cand, url) {
     exited = code
   })
 
-  const port = await waitPort(dir, 20_000, () => exited !== null)
+  const port = await waitPort(
+    dir,
+    20_000,
+    () => exited !== null,
+    () => profileProcessCount(dir, cand.path) > 0,
+  )
   if (!port) {
     await cleanupFailed({ dir, child, exe: cand.path })
     throw new Error(
@@ -391,7 +497,7 @@ async function launchOne(cand, url) {
         : "8 秒内没写出调试端口 DevToolsActivePort",
     )
   }
-  return { port, dir, child, name: cand.name, exe: cand.path }
+  return { port, dir, child, name: cand.name, exe: cand.path, seeded: seeded.seeded, seededFiles: seeded.copied }
 }
 
 /** 失败收尾：杀进程 + 删目录，都不抛错 */
@@ -512,7 +618,7 @@ async function evaluate(port, hostFragment, expression, timeoutMs = 8000) {
 }
 
 /** 在页面的 localStorage 里取 jwt + 组织码 —— 一次求值，两个都拿 */
-const READ_CREDS = `(() => {
+export const READ_CREDS = `(() => {
   const raw = (k) => { try { return localStorage.getItem(k) || "" } catch { return "" } }
   const pick = (k) => {
     const s = raw(k)
@@ -528,8 +634,65 @@ const READ_CREDS = `(() => {
       return (o && typeof o === "object" ? (o.value ?? o) : null) || null
     } catch { return null }
   }
-  const jwt = pick("MAGIC:user:authorization")
-  const org = pick("MAGIC:user:organizationCode")
+  // 键名快照：通用兜底要遍历 localStorage 的全部键
+  const keys = () => {
+    const out = []
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i)
+        if (k) out.push(k)
+      }
+    } catch {}
+    return out
+  }
+  const all = keys()
+  const firstOf = (names) => {
+    for (const k of names) {
+      const v = pick(k)
+      if (v) return v
+    }
+    return ""
+  }
+  // jwt：先读固定键；空则从 authorization / jwt / token 类键名里找第一个 eyJ（绝不把普通串当 jwt）
+  let jwt = firstOf(["MAGIC:user:authorization"])
+  if (!jwt) {
+    for (const k of all) {
+      if (!/authorization|jwt|token/i.test(k)) continue
+      const v = pick(k)
+      if (v && v.startsWith("eyJ")) { jwt = v; break }
+    }
+  }
+  // 组织码：国际站 2026-12 起写 organizationCode2；旧键与 teamshare 键保留兼容
+  let org = firstOf([
+    "MAGIC:user:organizationCode2",
+    "MAGIC:user:organizationCode",
+    "MAGIC:user:teamshareOrganizationCode",
+  ])
+  if (!org) {
+    // 通用兜底①：先按字面 organization...code 找，再放宽到 org...code（orgCodeV9 这类未知形态）
+    for (const k of all) {
+      if (!/organization.*code/i.test(k)) continue
+      const v = pick(k)
+      if (v) { org = v; break }
+    }
+    if (!org) {
+      for (const k of all) {
+        if (!/org.*code/i.test(k)) continue
+        const v = pick(k)
+        if (v) { org = v; break }
+      }
+    }
+  }
+  if (!org) {
+    // 通用兜底②：organizations 里第一项的 organizationCode / code / organization_code
+    const list = obj("MAGIC:user:organizations")
+    const item = Array.isArray(list) ? list[0] : (list && typeof list === "object" ? Object.values(list)[0] : null)
+    if (item && typeof item === "object") {
+      org = String(item.organizationCode || item.code || item.organization_code || "")
+    } else if (typeof item === "string") {
+      org = item
+    }
+  }
   if (!jwt || !jwt.startsWith("eyJ") || !org) return ""
   // 卡片上要显示一个能认的名字：**手机号 → 邮箱 → 昵称 → 真名**
   // （昵称是用户自己填的，可以不填也可以乱填；手机号是登录凭据本身。
@@ -652,6 +815,13 @@ export async function closeSession(session) {
 
   // ③ 删掉这一次的临时 profile。文件锁通常要等子进程死透才放，
   //    所以给它几次机会；删不掉就算了，下次 launch 会 sweep。
+  // ②b 短命 launcher 早退时，真正带窗口的进程仍端着这个 profile —— 按目录精确收掉，
+  //     否则下面的 rm 会一直 EBUSY，含复制来的 cookie 的临时目录就留在磁盘上了。
+  try {
+    killByProfileDir(session.dir, session.exe)
+  } catch {}
+  await new Promise((r) => setTimeout(r, 400))
+
   const dir = session.dir
   if (!dir) return
   for (let i = 0; i < 5; i++) {

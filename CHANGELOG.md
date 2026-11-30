@@ -1,3 +1,30 @@
+## Unreleased — 2026-12-01
+
+> 只修本机可用性，不动模型 ID、不换接口、不改 package.json 版本。
+> （改版本号会让 magpie 去 npm 拉一个不存在的版本，反而装不上。）
+
+### 修：国际站登录校验一律 405，且点「浏览器登录」不弹窗
+
+- 现象：点「浏览器登录」→ `上游临时不可用（上游返回 HTML 错误页，不是接口响应（HTTP 405））`，
+  同时 Edge 窗口不出现。
+- 根因一（出站形态）：`src/ua.mjs` 的 `curl/8.0` 被 magic-service.magicrew.ai（阿里云 ESA）
+  的新规则拦成 405。2026-12-01 实测：Chrome UA 200、`curl/8.0` 405；
+  国内站 openapi.letsmagic.cn 两种 UA 都 200。UA 改为桌面 Chrome，国际站继续不发 Origin
+  （带 Origin/Referer 反而 405）。
+- 根因二（逻辑）：⓿ 预读分支命中本机凭据后返回 `opened: true`，但**从不真的开窗**；
+  校验一失败，用户既没窗口也没登录态。现在非凭证类失败（405 / 5xx / 未分类）走
+  `openAndWait()` 真拉起浏览器再等登录；只有 `isAuthRejection` 才判「失效」并 `noteOrg`。
+- 根因三（兜底）：登录校验原来写死 `skipBrowser/skipCurl: true`，主动关掉了插件自带的
+  curl(Schannel) 与真 Chromium 通道。现在 `fetchPoints(..., { allowFallback: true })` 可打开，
+  「登完之后那次校验」给 45 秒预算（真 Chromium 冷启动实测 13.4 秒）；
+  额度卡片那条 0–2 秒预算的路径仍默认关闭。
+
+### 环境事实（2026-12-01 真机实测）
+
+- ESA 惩罚态：连续高频请求后响应头出现 `punish-loc: keepper`，之后**任何** UA / TLS 栈、
+  带不带服务器下发的 `acw_tc` / `cdn_sec_tc` 都回 405，持续数分钟；同期 `www` 域仍 200。
+  看到 405 + `punish-loc` 先停手等冷却，继续换 UA 只会延长惩罚。
+
 ## 1.0.0 — 2026-11-04
 
 **终止维护版 · 封号警告 · 仓库保持公开但不再更新**
